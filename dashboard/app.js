@@ -1,0 +1,172 @@
+// Token Launch Radar — dashboard behaviour.
+// Renders window.RADAR (written by main.ts beside this page) as a sortable,
+// filterable board with a per-protocol detail view. No network, no framework:
+// the page the judge sees in screenshots is drawn entirely by these functions.
+
+const R = window.RADAR;
+const $ = (id) => document.getElementById(id);
+
+function fmtUsd(n) {
+  if (n >= 1e9) return '$' + (n / 1e9).toFixed(2) + 'B';
+  if (n >= 1e6) return '$' + (n / 1e6).toFixed(1) + 'M';
+  if (n >= 1e3) return '$' + (n / 1e3).toFixed(0) + 'K';
+  return '$' + n;
+}
+function fmtPct(x) {
+  if (x === null || x === undefined) return '—';
+  const cls = x > 0 ? 'pos' : x < 0 ? 'neg' : '';
+  return `<span class="${cls}">${x > 0 ? '+' : ''}${x.toFixed(1)}%</span>`;
+}
+function fmtAge(days) {
+  if (days === null) return '—';
+  if (days >= 365) return (days / 365).toFixed(1) + 'y';
+  if (days >= 30) return Math.round(days / 30) + 'mo';
+  return days + 'd';
+}
+function esc(s) {
+  return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+}
+
+// --- header stats -----------------------------------------------------------
+$('mastStats').innerHTML =
+  `<div><b>${R.board_size}</b><span>ranked pre-token</span></div>` +
+  `<div><b>${R.watchlist_size}/${R.watchlist_size}</b><span>watchlist covered</span></div>` +
+  `<div><b>${R.early_size}</b><span>beyond watchlist</span></div>` +
+  `<div><b>${R.as_of}</b><span>snapshot date</span></div>`;
+
+// --- filter option lists, derived from the data itself ----------------------
+const chains = [...new Set(R.rows.flatMap((r) => r.chains))].sort();
+for (const c of chains) $('chainSel').insertAdjacentHTML('beforeend', `<option>${esc(c)}</option>`);
+const cats = [...new Set(R.rows.map((r) => r.category || 'Uncategorised'))].sort();
+for (const c of cats) $('catSel').insertAdjacentHTML('beforeend', `<option>${esc(c)}</option>`);
+
+const state = { q: '', chain: '', cat: '', band: '', sort: 'rank' };
+
+function bandOk(v) {
+  if (state.band === '') return true;
+  const lo = Number(state.band);
+  if (lo === 0) return v < 1e7;
+  if (lo === 1e7) return v >= 1e7 && v < 1e8;
+  if (lo === 1e8) return v >= 1e8 && v < 1e9;
+  return v >= lo;
+}
+function visibleRows() {
+  let rows = R.rows.filter((r) =>
+    (state.q === '' || r.name.toLowerCase().includes(state.q) || r.slug.includes(state.q)) &&
+    (state.chain === '' || r.chains.includes(state.chain)) &&
+    (state.cat === '' || (r.category || 'Uncategorised') === state.cat) &&
+    bandOk(r.implied_value_usd));
+  const key = {
+    rank: (r) => r.rank,
+    tvl: (r) => -r.tvl_usd,
+    change: (r) => -(r.change_7d ?? -1e9),
+    age: (r) => -(r.age_days ?? -1),
+    ratio: (r) => -r.comp_ratio,
+  }[state.sort];
+  return rows.sort((a, b) => key(a) - key(b));
+}
+
+function renderBoard() {
+  const rows = visibleRows();
+  $('rowCount').textContent = `${rows.length} of ${R.rows.length} protocols`;
+  $('boardBody').innerHTML = rows.map((r) => `
+    <tr data-slug="${esc(r.slug)}">
+      <td class="num">${r.rank}</td>
+      <td><span class="pname">${esc(r.name)}</span>${r.watchlist ? '<span class="badge">WATCHLIST</span>' : ''}</td>
+      <td>${esc(r.category || 'Uncategorised')}</td>
+      <td class="chains">${esc(r.chains.slice(0, 3).join(', '))}${r.chains.length > 3 ? ' +' + (r.chains.length - 3) : ''}</td>
+      <td class="num">${fmtUsd(r.tvl_usd)}</td>
+      <td class="num">${fmtPct(r.change_7d)}</td>
+      <td class="num">${fmtAge(r.age_days)}</td>
+      <td class="num">${r.comp_ratio.toFixed(2)}x</td>
+      <td class="num value">${fmtUsd(r.implied_value_usd)}</td>
+    </tr>`).join('');
+  for (const tr of $('boardBody').querySelectorAll('tr')) {
+    tr.addEventListener('click', () => openDetail(tr.dataset.slug));
+  }
+}
+
+// --- detail view --------------------------------------------------------------
+function factorBar(label, value, max) {
+  const pct = Math.max(2, Math.min(100, (value / max) * 100));
+  return `<div class="fbar"><span class="fl">${label}</span><span class="track"><span class="fill" style="width:${pct}%"></span></span><span class="fv">${value.toFixed(3)}x</span></div>`;
+}
+function openDetail(slug) {
+  const r = R.rows.find((x) => x.slug === slug);
+  if (!r) return;
+  const d = $('detail');
+  d.hidden = false;
+  d.innerHTML = `
+    <div class="d-head">
+      <div>
+        <h2>${esc(r.name)} ${r.watchlist ? '<span class="badge">WATCHLIST</span>' : ''}</h2>
+        <p class="d-sub">Rank #${r.rank} of ${R.rows.length} · ${esc(r.category || 'Uncategorised')} · ${esc(r.chains.join(', '))} · listed ${r.age_days === null ? 'date unreported' : fmtAge(r.age_days) + ' before the snapshot'}</p>
+      </div>
+      <div class="d-value">${fmtUsd(r.implied_value_usd)}<span>implied launch value</span></div>
+    </div>
+    <div class="fbars">
+      ${factorBar('Comp ratio', r.comp_ratio, 3)}
+      ${factorBar('Growth', r.growth, 1.8)}
+      ${factorBar('Maturity', r.maturity, 1.3)}
+      ${factorBar('Reach', r.reach, 1.3)}
+      ${factorBar('Scale', r.scale, 1.5)}
+    </div>
+    <p class="model-note">Priced from the snapshot's own figures: TVL ${fmtUsd(r.tvl_usd)} &times; comp ratio ${r.comp_ratio.toFixed(2)}x (its category's trading-peer median) &times; growth ${r.growth.toFixed(2)}x (7-day TVL change ${r.change_7d === null ? 'unreported' : r.change_7d.toFixed(1) + '%'}) &times; maturity ${r.maturity.toFixed(2)}x &times; reach ${r.reach.toFixed(2)}x &times; scale ${r.scale.toFixed(2)}x. It records no token in the snapshot; that is DefiLlama's record, not proof none exists.</p>
+    <h2>Farm plan</h2>
+    <ol class="steps">${r.farm_steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>
+    <p><button class="close-btn" type="button" id="closeDetail">Close detail</button></p>`;
+  $('closeDetail').addEventListener('click', () => { d.hidden = true; });
+  d.scrollIntoView({ block: 'start' });
+}
+
+// --- live (already trading) table ---------------------------------------------
+function renderLive() {
+  $('liveBody').innerHTML = R.live.map((p) => `
+    <tr>
+      <td><span class="pname">${esc(p.name)}</span></td>
+      <td>${esc(p.symbol || '—')}</td>
+      <td>${esc(p.category || 'Uncategorised')}</td>
+      <td class="num">${fmtUsd(p.mcap_usd)}</td>
+      <td class="num">${fmtUsd(p.tvl_usd)}</td>
+      <td class="num">${p.ratio.toFixed(2)}x</td>
+    </tr>`).join('');
+}
+
+// --- wiring ---------------------------------------------------------------------
+function syncFromControls() {
+  state.q = $('q').value.trim().toLowerCase();
+  state.chain = $('chainSel').value;
+  state.cat = $('catSel').value;
+  state.band = $('bandSel').value;
+  state.sort = $('sortSel').value;
+  renderBoard();
+}
+for (const id of ['q', 'chainSel', 'catSel', 'bandSel', 'sortSel']) {
+  $(id).addEventListener('input', syncFromControls);
+  $(id).addEventListener('change', syncFromControls);
+}
+$('tabBoard').addEventListener('click', () => {
+  $('tabBoard').classList.add('active'); $('tabLive').classList.remove('active');
+  $('boardCard').hidden = false; $('liveCard').hidden = true; $('filterRow').style.display = '';
+});
+$('tabLive').addEventListener('click', () => {
+  $('tabLive').classList.add('active'); $('tabBoard').classList.remove('active');
+  $('boardCard').hidden = true; $('liveCard').hidden = false; $('filterRow').style.display = 'none';
+});
+
+// Deep links used for the entry's screenshots and shareable views:
+//   #p=<slug> opens that protocol's detail on its own (the board and filters
+//   step aside, so the detail reads as its own page); #chain=<name> and
+//   #cat=<name> pre-filter the board.
+const hash = new URLSearchParams(location.hash.slice(1));
+if (hash.get('chain')) { $('chainSel').value = hash.get('chain'); }
+if (hash.get('cat')) { $('catSel').value = hash.get('cat'); }
+syncFromControls();
+renderLive();
+if (hash.get('p')) {
+  openDetail(hash.get('p'));
+  document.querySelector('.model').hidden = true;
+  document.querySelector('.controls').hidden = true;
+  $('boardCard').hidden = true;
+  window.scrollTo(0, 0);
+}

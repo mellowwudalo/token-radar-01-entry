@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Launch Radar — pre-token protocols ranked by implied launch value</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="masthead">
+  <div class="masthead-in">
+    <div>
+      <h1>TOKEN LAUNCH RADAR</h1>
+      <p class="tagline">Every protocol that records no token yet, ranked by what its launch would be worth — with the farm plan for each.</p>
+    </div>
+    <div class="mast-stats" id="mastStats"></div>
+  </div>
+</header>
+
+<main>
+  <section class="model card">
+    <h2>How the ranking is priced</h2>
+    <p class="formula">implied value = TVL &times; comp ratio &times; growth &times; maturity &times; reach &times; scale</p>
+    <div class="factors">
+      <div><h3>Comp ratio</h3><p>The median market-cap / TVL of already-trading protocols in the same category, computed from this snapshot and shrunk toward the global median (weight n/(n+12), clamped 0.01–3.0). A launch is priced like its trading peers, never by a picked multiple.</p></div>
+      <div><h3>Growth</h3><p>(1 + 7-day TVL change)<sup>0.35</sup>, clamped 0.6–1.8. Log-dampened: one hot week cannot dominate a launch value, and a shrinking protocol is marked down, not out.</p></div>
+      <div><h3>Maturity</h3><p>0.72 + 0.16 &middot; ln(1 + age in days / 60), clamped 0.7–1.3. The longer a protocol has run with no token, the more a launch is worth; unknown listing dates score 0.9.</p></div>
+      <div><h3>Reach &amp; scale</h3><p>+5% per extra chain (max +30%); scale is (TVL / $1M)<sup>0.08</sup> clamped 1.0–1.5. Multi-chain, deep-book protocols launch deeper.</p></div>
+    </div>
+    <p class="model-note">The same formula scores every row from the snapshot's own fields — no name is hardcoded, so the program ranks protocols that do not exist yet as soon as a snapshot names them. Protocols whose token already trades are never ranked here: they are the comparison set the comp ratio is built from, listed separately under “Already trading”. An implied value is this board's model claim, not a prediction that a token will be issued.</p>
+  </section>
+
+  <section class="controls card">
+    <div class="tabs">
+      <button id="tabBoard" class="tab active" type="button">Pre-token board</button>
+      <button id="tabLive" class="tab" type="button">Already trading (comparison set)</button>
+    </div>
+    <div class="control-row" id="filterRow">
+      <label>Search <input id="q" type="text" placeholder="name or slug"></label>
+      <label>Chain <select id="chainSel"><option value="">All chains</option></select></label>
+      <label>Category <select id="catSel"><option value="">All categories</option></select></label>
+      <label>Implied value <select id="bandSel">
+        <option value="">Any value</option>
+        <option value="1000000000">$1B and up</option>
+        <option value="100000000">$100M – $1B</option>
+        <option value="10000000">$10M – $100M</option>
+        <option value="0">Under $10M</option>
+      </select></label>
+      <label>Sort by <select id="sortSel">
+        <option value="rank">Implied value (rank)</option>
+        <option value="tvl">TVL</option>
+        <option value="change">7-day change</option>
+        <option value="age">Age (days listed)</option>
+        <option value="ratio">Comp ratio</option>
+      </select></label>
+      <span class="count" id="rowCount"></span>
+    </div>
+  </section>
+
+  <section class="card" id="boardCard">
+    <table id="board">
+      <thead><tr>
+        <th class="num">#</th><th>Protocol</th><th>Category</th><th>Chains</th>
+        <th class="num">TVL</th><th class="num">7d %</th><th class="num">Age</th>
+        <th class="num">Comp</th><th class="num">Implied value</th>
+      </tr></thead>
+      <tbody id="boardBody"></tbody>
+    </table>
+  </section>
+
+  <section class="card" id="liveCard" hidden>
+    <h2>Already trading — the comparison set</h2>
+    <p class="model-note">These protocols' tokens already trade, so they are never ranked as launches. Their market-cap / TVL ratios, by category, are what prices the pre-token board above.</p>
+    <table id="liveTable">
+      <thead><tr><th>Protocol</th><th>Symbol</th><th>Category</th><th class="num">Market cap</th><th class="num">TVL</th><th class="num">Mcap / TVL</th></tr></thead>
+      <tbody id="liveBody"></tbody>
+    </table>
+  </section>
+
+  <section class="card" id="detail" hidden></section>
+
+  <footer>
+    <p>Source: a sealed DefiLlama protocol snapshot (TVL, 7-day change, category, chains, listing date). “Records no token” is DefiLlama's record, not proof a token does not exist. Farm plans state indicative costs at snapshot-time chain conditions; re-check gas and rates before acting.</p>
+  </footer>
+</main>
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
