@@ -32,7 +32,18 @@ $('mastStats').innerHTML =
   `<div><b>${R.board_size}</b><span>ranked pre-token</span></div>` +
   `<div><b>${R.watchlist_size}/${R.watchlist_size}</b><span>watchlist covered</span></div>` +
   `<div><b>${R.early_size}</b><span>beyond watchlist</span></div>` +
+  `<div><b>${R.validation.auc.toFixed(2)}</b><span>holdout AUC</span></div>` +
   `<div><b>${R.as_of}</b><span>snapshot date</span></div>`;
+
+// --- model + validation figures, all computed by the program at run time -----
+const V = R.validation;
+$('curvePeers').textContent = `${V.live_peers} trading protocols`;
+$('curveSlope').textContent = V.global_slope.toFixed(2);
+$('curveReps').textContent = String(V.bootstrap_reps);
+$('valAuc').textContent = V.auc.toFixed(2);
+$('valErr').textContent = '×/÷ ' + Math.exp(V.median_log_err).toFixed(1);
+$('valApe').textContent = V.median_ape_pct.toFixed(0) + '%';
+$('valFit').textContent = `${V.live_peers} peers · ${V.fitted_categories} category curves`;
 
 // --- filter option lists, derived from the data itself ----------------------
 const chains = [...new Set(R.rows.flatMap((r) => r.chains))].sort();
@@ -79,7 +90,7 @@ function renderBoard() {
       <td class="num">${fmtPct(r.change_7d)}</td>
       <td class="num">${fmtAge(r.age_days)}</td>
       <td class="num">${r.comp_ratio.toFixed(2)}x</td>
-      <td class="num value">${fmtUsd(r.implied_value_usd)}</td>
+      <td class="num value">${fmtUsd(r.implied_value_usd)}<span class="range">${fmtUsd(r.implied_lo_usd)} – ${fmtUsd(r.implied_hi_usd)}</span></td>
     </tr>`).join('');
   for (const tr of $('boardBody').querySelectorAll('tr')) {
     tr.addEventListener('click', () => openDetail(tr.dataset.slug));
@@ -90,6 +101,15 @@ function renderBoard() {
 function factorBar(label, value, max) {
   const pct = Math.max(2, Math.min(100, (value / max) * 100));
   return `<div class="fbar"><span class="fl">${label}</span><span class="track"><span class="fill" style="width:${pct}%"></span></span><span class="fv">${value.toFixed(3)}x</span></div>`;
+}
+function intervalBar(r) {
+  const lo = Math.log(r.implied_lo_usd), hi = Math.log(r.implied_hi_usd), pt = Math.log(r.implied_value_usd);
+  const min = lo - (hi - lo) * 0.25 - 0.01, max = hi + (hi - lo) * 0.25 + 0.01;
+  const left = ((lo - min) / (max - min)) * 100;
+  const width = Math.max(2, ((hi - lo) / (max - min)) * 100);
+  const mark = ((pt - min) / (max - min)) * 100;
+  return `<div class="ibar"><span class="iseg" style="left:${left}%;width:${width}%"></span><span class="imark" style="left:${mark}%"></span></div>
+    <p class="model-note">90% range ${fmtUsd(r.implied_lo_usd)} – ${fmtUsd(r.implied_hi_usd)}: where this value lands when the whole fit is re-run on ${R.validation.bootstrap_reps} bootstrap resamples of the trading set. The marker is the board's point estimate.</p>`;
 }
 function openDetail(slug) {
   const r = R.rows.find((x) => x.slug === slug);
@@ -104,14 +124,15 @@ function openDetail(slug) {
       </div>
       <div class="d-value">${fmtUsd(r.implied_value_usd)}<span>implied launch value</span></div>
     </div>
+    ${intervalBar(r)}
     <div class="fbars">
-      ${factorBar('Comp ratio', r.comp_ratio, 3)}
+      ${factorBar('Size curve', r.comp_ratio, 3)}
+      ${factorBar('Peer odds', r.peer_odds, 2.5)}
       ${factorBar('Growth', r.growth, 1.8)}
       ${factorBar('Maturity', r.maturity, 1.3)}
       ${factorBar('Reach', r.reach, 1.3)}
-      ${factorBar('Scale', r.scale, 1.5)}
     </div>
-    <p class="model-note">Priced from the snapshot's own figures: TVL ${fmtUsd(r.tvl_usd)} &times; comp ratio ${r.comp_ratio.toFixed(2)}x (its category's trading-peer median) &times; growth ${r.growth.toFixed(2)}x (7-day TVL change ${r.change_7d === null ? 'unreported' : r.change_7d.toFixed(1) + '%'}) &times; maturity ${r.maturity.toFixed(2)}x &times; reach ${r.reach.toFixed(2)}x &times; scale ${r.scale.toFixed(2)}x. It records no token in the snapshot; that is DefiLlama's record, not proof none exists.</p>
+    <p class="model-note">Priced from the snapshot's own figures: the ${esc(r.category || 'Uncategorised')} size curve values its TVL of ${fmtUsd(r.tvl_usd)} at ${r.comp_ratio.toFixed(2)}x (${fmtUsd(Math.round(r.comp_ratio * r.tvl_usd))}), corrected by peer odds ${r.peer_odds.toFixed(2)}x (the median actual-vs-curve vote of its 20 nearest trading peers), then growth ${r.growth.toFixed(2)}x (7-day TVL change ${r.change_7d === null ? 'unreported' : r.change_7d.toFixed(1) + '%'}) &times; maturity ${r.maturity.toFixed(2)}x &times; reach ${r.reach.toFixed(2)}x. It records no token in the snapshot; that is DefiLlama's record, not proof none exists.</p>
     <h2>Farm plan</h2>
     <ol class="steps">${r.farm_steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>
     <p><button class="close-btn" type="button" id="closeDetail">Close detail</button></p>`;
@@ -166,6 +187,7 @@ renderLive();
 if (hash.get('p')) {
   openDetail(hash.get('p'));
   document.querySelector('.model').hidden = true;
+  $('validation').hidden = true;
   document.querySelector('.controls').hidden = true;
   $('boardCard').hidden = true;
   window.scrollTo(0, 0);

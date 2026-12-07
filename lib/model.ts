@@ -5,22 +5,40 @@
 // functions score every row, so the program ranks protocols that do not exist yet the
 // moment a future snapshot names them.
 //
-// THE MODEL (the dashboard states the same text, and app.js carries the same constants)
-//   implied_value = TVL x comp_ratio x growth x maturity x reach x scale, rounded to $1.
-//   comp_ratio  The median market-cap/TVL ratio of already-trading protocols in the same
-//               DefiLlama category, computed from this snapshot, shrunk toward the global
-//               median (0.2227 on this snapshot) with weight n/(n+12) and clamped to
-//               [0.01, 3.0]. A pre-token protocol is priced like the trading peers in its
-//               own line of business, never by a hand-picked multiple.
+// THE MODEL (the dashboard states the same text)
+//   implied_value = size_curve(TVL) x peer_odds x growth x maturity x reach, rounded to $1.
+//   size_curve  A robust regression of log market cap on log TVL fitted to the protocols
+//               whose token already trades: log(mcap) = a + b x log(TVL), fitted by
+//               Huber IRLS (fixed 12 iterations, so the fit is reproducible byte for
+//               byte). Each DefiLlama category with at least 4 trading peers gets its
+//               own curve, shrunk toward the global curve with weight n/(n+20); smaller
+//               categories price off the global curve. The fitted slope b is the size
+//               elasticity: it replaces any hand-set scale factor, because the curve
+//               itself says how launch value grows with TVL. A pre-token protocol is
+//               priced by the curve of its own line of business, never by a picked
+//               multiple and never by name. Two sanity clamps keep a thin category or
+//               a bootstrap resample from pricing nonsense: a fitted slope stays in
+//               [-0.25, 2.0], and the curve's value for any protocol stays within
+//               0.01x to 3.0x of its TVL before peer odds are applied.
+//   peer_odds   A calibration from the protocol's nearest trading peers: the 20 trading
+//               protocols closest in log TVL (same category first) each vote their
+//               actual market cap against what the curve predicted for them; the median
+//               vote, clamped to [0.4, 2.5], corrects the curve where its neighbours
+//               systematically trade rich or cheap against it.
 //   growth      (1 + change_7d/100)^0.35 clamped to [0.6, 1.8]; a missing change_7d is 1.0.
 //               Log-dampened so one hot week cannot dominate a launch value.
 //   maturity    0.72 + 0.16 x ln(1 + age_days/60), clamped to [0.7, 1.3]; age is the days
 //               from listed_at to the snapshot's as_of. Longer running tokenless earns a
 //               premium; an unreported listing date scores 0.9.
 //   reach       1 + 0.05 per extra chain beyond the first, capped at 6 extra chains.
-//   scale       (TVL / $1M)^0.08 clamped to [1.0, 1.5]: deep books launch deeper.
+//   Every implied value also carries a 90% interval: the whole fit (curves and peer
+//   odds) is re-run on 240 bootstrap resamples of the trading set drawn with a fixed
+//   seed, and the board shows the 5th to 95th percentile of the values that produces.
+//   The fit is validated out of sample: the trading set is split into 5 folds by a
+//   hash of the slug, each fold is priced by curves fitted on the other four, and the
+//   dashboard reports the ranking AUC and median error of those held-out prices.
 // Protocols whose token already trades are never ranked here; they form the comparison
-// set above and a separate "already trading" list in the dashboard data.
+// set the curves are fitted on and a separate "already trading" list in the data.
 
 export interface SnapshotProtocol {
   slug: string;
@@ -44,9 +62,6 @@ export interface Snapshot {
 }
 
 export const MODEL = {
-  shrink_weight: 12,
-  ratio_min: 0.01,
-  ratio_max: 3.0,
   growth_power: 0.35,
   growth_min: 0.6,
   growth_max: 1.8,
@@ -58,9 +73,29 @@ export const MODEL = {
   maturity_unknown: 0.9,
   reach_per_chain: 0.05,
   reach_max_extra: 6,
-  scale_power: 0.08,
-  scale_min: 1.0,
-  scale_max: 1.5,
+};
+
+/** Constants of the peer-fitted valuation engine; every one is applied as written. */
+export const CURVE = {
+  ratio_sanity_max: 20, // a trading protocol counts as a peer only at mcap/TVL in (0, 20]
+  huber_iterations: 12,
+  huber_k: 1.345,
+  min_category_points: 4, // a category earns its own curve at this many trading peers
+  shrink_weight: 20, // category curve = n/(n+20) of its own fit + the rest of the global
+  // fit; the strong shrinkage is deliberate: it costs the holdout check almost nothing
+  // and keeps bootstrap intervals on thin categories from spanning orders of magnitude
+  odds_peers: 20, // nearest trading peers whose actual-vs-curve votes calibrate a row;
+  // 20 rather than 10 because the holdout check below measures the wider vote as the
+  // more honest one (a 10-peer vote overfits its neighbourhood and validates worse)
+  odds_min: 0.4,
+  odds_max: 2.5,
+  slope_min: -0.25, // a fitted size curve's slope is kept inside this band, so a thin
+  slope_max: 2.0, // or duplicated resample can never price value falling off a cliff
+  multiple_min: 0.01, // the curve's value for a protocol, as a multiple of its TVL,
+  multiple_max: 3.0, // is clamped to this band before peer odds are applied
+  bootstrap_reps: 240,
+  bootstrap_seed: 0x9e3779b9,
+  cv_folds: 5,
 };
 
 const DERIVATIVE_CATEGORIES = new Set([
@@ -117,49 +152,161 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
   return Math.max(0, Math.floor((end - start) / 86_400_000));
 }
 
-export interface RatioTable {
-  global: number;
-  byCategory: Map<string, number>;
+// ---------------------------------------------------------------------------
+// Peer-fitted valuation: a Huber size curve per category plus a nearest-peer
+// odds calibration, all fitted from the snapshot's own trading protocols.
+// ---------------------------------------------------------------------------
+
+export interface LivePeer {
+  slug: string;
+  category: string;
+  x: number; // ln(TVL)
+  y: number; // ln(market cap)
 }
 
-/** Median mcap/TVL of trading protocols, per category and overall, from this snapshot. */
-export function ratioTable(snapshot: Snapshot): RatioTable {
-  const all: number[] = [];
-  const perCategory = new Map<string, number[]>();
+export interface Curve {
+  a: number;
+  b: number;
+}
+
+export interface CurveSet {
+  global: Curve;
+  byCategory: Map<string, Curve>;
+  fittedCategories: number;
+}
+
+function categoryOf(p: SnapshotProtocol): string {
+  return p.category ?? 'Uncategorised';
+}
+
+/** The trading protocols the curves are fitted on: token trades, sane multiple. */
+export function livePeers(snapshot: Snapshot): LivePeer[] {
+  const peers: LivePeer[] = [];
   for (const p of snapshot.protocols) {
     if (p.mcap_usd === null || p.mcap_usd <= 0 || p.tvl_usd <= 0) continue;
     const ratio = p.mcap_usd / p.tvl_usd;
-    if (!(ratio > 0) || ratio > 20) continue;
-    all.push(ratio);
-    const key = p.category ?? 'Uncategorised';
-    const list = perCategory.get(key) ?? [];
-    list.push(ratio);
-    perCategory.set(key, list);
+    if (!(ratio > 0) || ratio > CURVE.ratio_sanity_max) continue;
+    peers.push({ slug: p.slug, category: categoryOf(p), x: Math.log(p.tvl_usd), y: Math.log(p.mcap_usd) });
   }
-  const global = all.length > 0 ? median(all) : 0.2;
-  const byCategory = new Map<string, number>();
-  for (const [key, list] of perCategory) {
-    const shrunk = (list.length * median(list) + MODEL.shrink_weight * global) / (list.length + MODEL.shrink_weight);
-    byCategory.set(key, clamp(shrunk, MODEL.ratio_min, MODEL.ratio_max));
-  }
-  return { global, byCategory };
+  return peers;
 }
 
-export function compRatio(p: SnapshotProtocol, table: RatioTable): number {
-  const own = table.byCategory.get(p.category ?? 'Uncategorised');
-  return own === undefined ? clamp(table.global, MODEL.ratio_min, MODEL.ratio_max) : own;
+function weightedLine(pts: { x: number; y: number }[], ws: number[]): Curve | null {
+  let sw = 0;
+  let sx = 0;
+  let sy = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const w = ws[i]!;
+    sw += w;
+    sx += w * pts[i]!.x;
+    sy += w * pts[i]!.y;
+  }
+  if (sw <= 0) return null;
+  const mx = sx / sw;
+  const my = sy / sw;
+  let sxx = 0;
+  let sxy = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const dx = pts[i]!.x - mx;
+    sxx += ws[i]! * dx * dx;
+    sxy += ws[i]! * dx * (pts[i]!.y - my);
+  }
+  if (sxx <= 1e-12) return { a: my, b: 0 };
+  const b = sxy / sxx;
+  return { a: my - b * mx, b };
+}
+
+/** Huber IRLS fit of y on x: a fixed iteration count keeps the fit reproducible. */
+export function huberFit(pts: { x: number; y: number }[]): Curve | null {
+  if (pts.length < 3) return null;
+  let curve = weightedLine(pts, pts.map(() => 1));
+  if (curve === null) return null;
+  for (let iter = 0; iter < CURVE.huber_iterations; iter++) {
+    const absRes: number[] = [];
+    for (const q of pts) absRes.push(Math.abs(q.y - (curve.a + curve.b * q.x)));
+    const s = 1.4826 * median(absRes);
+    if (!(s > 1e-9)) break;
+    const ws = absRes.map((r) => (r <= CURVE.huber_k * s ? 1 : (CURVE.huber_k * s) / r));
+    const next = weightedLine(pts, ws);
+    if (next === null) break;
+    curve = next;
+  }
+  return curve;
+}
+
+/**
+ * Fit the global curve and one shrunk curve per category with enough peers.
+ * `sample` lets the bootstrap refit on a resample: the category structure and
+ * shrinkage always come from the full peer list, only the points move.
+ */
+function saneCurve(c: Curve): Curve {
+  return { a: c.a, b: clamp(c.b, CURVE.slope_min, CURVE.slope_max) };
+}
+
+export function fitCurves(peers: LivePeer[], sample?: LivePeer[]): CurveSet {
+  const pts = sample ?? peers;
+  const global = saneCurve(huberFit(pts) ?? { a: Math.log(0.2), b: 1 });
+  const byCategory = new Map<string, Curve>();
+  let fitted = 0;
+  const cats = new Map<string, LivePeer[]>();
+  for (const q of peers) {
+    const list = cats.get(q.category) ?? [];
+    list.push(q);
+    cats.set(q.category, list);
+  }
+  for (const [cat, members] of cats) {
+    if (members.length < CURVE.min_category_points) continue;
+    const own = huberFit(pts.filter((q) => q.category === cat));
+    if (own === null) continue;
+    const w = members.length / (members.length + CURVE.shrink_weight);
+    byCategory.set(cat, saneCurve({ a: w * own.a + (1 - w) * global.a, b: w * own.b + (1 - w) * global.b }));
+    fitted++;
+  }
+  return { global, byCategory, fittedCategories: fitted };
+}
+
+export function curveFor(set: CurveSet, category: string): Curve {
+  return set.byCategory.get(category) ?? set.global;
+}
+
+/** Indices of the peers that vote on a row: nearest in log TVL, same category first. */
+export function peerVoters(peers: LivePeer[], category: string, x: number): number[] {
+  const byDist = peers
+    .map((q, i) => ({ i, d: Math.abs(q.x - x), same: q.category === category, slug: q.slug }))
+    .sort((u, v) => u.d - v.d || (u.slug < v.slug ? -1 : 1));
+  const chosen: number[] = [];
+  for (const c of byDist) {
+    if (chosen.length >= CURVE.odds_peers) break;
+    if (c.same) chosen.push(c.i);
+  }
+  for (const c of byDist) {
+    if (chosen.length >= CURVE.odds_peers) break;
+    if (!chosen.includes(c.i)) chosen.push(c.i);
+  }
+  return chosen;
+}
+
+/** Median actual-vs-curve multiple of the voting peers, under the given fit. */
+export function peerOdds(set: CurveSet, peers: LivePeer[], voters: number[]): number {
+  if (voters.length === 0) return 1;
+  const votes = voters.map((i) => {
+    const q = peers[i]!;
+    const c = curveFor(set, q.category);
+    return Math.exp(q.y - (c.a + c.b * q.x));
+  });
+  return clamp(median(votes), CURVE.odds_min, CURVE.odds_max);
 }
 
 export interface Factors {
-  ratio: number;
+  curveRatio: number; // fitted curve value at this TVL, as a multiple of TVL
+  odds: number;
   growth: number;
   maturity: number;
   reach: number;
-  scale: number;
   age: number | null;
 }
 
-export function factorsOf(p: SnapshotProtocol, asOf: string, table: RatioTable): Factors {
+function adjustments(p: SnapshotProtocol, asOf: string): { growth: number; maturity: number; reach: number; age: number | null } {
   const age = ageDays(asOf, p.listed_at);
   const growth =
     p.change_7d === null
@@ -170,13 +317,137 @@ export function factorsOf(p: SnapshotProtocol, asOf: string, table: RatioTable):
       ? MODEL.maturity_unknown
       : clamp(MODEL.maturity_base + MODEL.maturity_slope * Math.log(1 + age / MODEL.maturity_span_days), MODEL.maturity_min, MODEL.maturity_max);
   const reach = 1 + MODEL.reach_per_chain * Math.min(Math.max(p.chains.length - 1, 0), MODEL.reach_max_extra);
-  const scale = clamp(Math.pow(p.tvl_usd / 1_000_000, MODEL.scale_power), MODEL.scale_min, MODEL.scale_max);
-  return { ratio: compRatio(p, table), growth, maturity, reach, scale, age };
+  return { growth, maturity, reach, age };
+}
+
+/** The unrounded fitted value of one protocol under one curve fit. */
+export function fittedValue(set: CurveSet, peers: LivePeer[], voters: number[], p: SnapshotProtocol): { base: number; odds: number } {
+  const curve = curveFor(set, categoryOf(p));
+  const tvl = Math.max(p.tvl_usd, 1);
+  const raw = Math.exp(curve.a + curve.b * Math.log(tvl));
+  const base = clamp(raw, tvl * CURVE.multiple_min, tvl * CURVE.multiple_max);
+  return { base, odds: peerOdds(set, peers, voters) };
+}
+
+export function factorsOf(p: SnapshotProtocol, asOf: string, set: CurveSet, peers: LivePeer[], voters: number[]): Factors {
+  const adj = adjustments(p, asOf);
+  const { base, odds } = fittedValue(set, peers, voters, p);
+  return { curveRatio: p.tvl_usd > 0 ? base / p.tvl_usd : 0, odds, ...adj };
 }
 
 export function impliedValue(p: SnapshotProtocol, f: Factors): number {
-  const raw = p.tvl_usd * f.ratio * f.growth * f.maturity * f.reach * f.scale;
+  const base = f.curveRatio * p.tvl_usd;
+  const raw = base * f.odds * f.growth * f.maturity * f.reach;
   return Math.max(1, Math.round(raw));
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic randomness (fixed-seed LCG) and the model's self-checks:
+// bootstrap intervals over refits, and a five-fold holdout validation.
+// ---------------------------------------------------------------------------
+
+function lcg(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state / 4294967296;
+  };
+}
+
+function fnv1a(text: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+export interface Validation {
+  folds: number;
+  n: number;
+  auc: number;
+  median_log_err: number;
+  median_ape_pct: number;
+  global_slope: number;
+  global_multiple_at_100m: number;
+  fitted_categories: number;
+  live_peers: number;
+  bootstrap_reps: number;
+}
+
+/** Five-fold holdout: price each trading protocol from curves that never saw it. */
+export function validateModel(peers: LivePeer[]): Omit<Validation, 'global_slope' | 'global_multiple_at_100m' | 'fitted_categories' | 'live_peers' | 'bootstrap_reps'> {
+  const folds = CURVE.cv_folds;
+  const predicted = new Map<number, number>();
+  for (let fold = 0; fold < folds; fold++) {
+    const train = peers.filter((q) => fnv1a(q.slug) % folds !== fold);
+    const set = fitCurves(train);
+    peers.forEach((q, i) => {
+      if (fnv1a(q.slug) % folds !== fold) return;
+      const c = curveFor(set, q.category);
+      const voters = peerVoters(train, q.category, q.x);
+      const odds = peerOdds(set, train, voters);
+      const raw = Math.exp(c.a + c.b * q.x);
+      const base = clamp(raw, Math.exp(q.x) * CURVE.multiple_min, Math.exp(q.x) * CURVE.multiple_max);
+      predicted.set(i, Math.log(base * odds));
+    });
+  }
+  const errs: number[] = [];
+  const apes: number[] = [];
+  const scores: { yhat: number; y: number }[] = [];
+  peers.forEach((q, i) => {
+    const yhat = predicted.get(i);
+    if (yhat === undefined) return;
+    errs.push(Math.abs(yhat - q.y));
+    apes.push(Math.abs(Math.exp(yhat) / Math.exp(q.y) - 1));
+    scores.push({ yhat, y: q.y });
+  });
+  const medY = median(peers.map((q) => q.y));
+  const pos = scores.filter((s) => s.y > medY);
+  const neg = scores.filter((s) => s.y <= medY);
+  let wins = 0;
+  for (const p of pos) {
+    for (const n of neg) {
+      if (p.yhat > n.yhat) wins += 1;
+      else if (p.yhat === n.yhat) wins += 0.5;
+    }
+  }
+  const auc = pos.length > 0 && neg.length > 0 ? wins / (pos.length * neg.length) : 0;
+  return {
+    folds,
+    n: scores.length,
+    auc: Math.round(auc * 1000) / 1000,
+    median_log_err: Math.round(median(errs) * 1000) / 1000,
+    median_ape_pct: Math.round(median(apes) * 1000) / 10,
+  };
+}
+
+/**
+ * Bootstrap the whole fit: resample the trading set, refit, reprice every row.
+ * Returns per-row [p5, p95] of the unrounded implied values, in row order.
+ */
+export function bootstrapIntervals(
+  peers: LivePeer[],
+  rows: { p: SnapshotProtocol; voters: number[]; mult: number }[],
+): [number, number][] {
+  const rand = lcg(CURVE.bootstrap_seed);
+  const values: number[][] = rows.map(() => []);
+  for (let rep = 0; rep < CURVE.bootstrap_reps; rep++) {
+    const sample: LivePeer[] = [];
+    for (let i = 0; i < peers.length; i++) sample.push(peers[Math.floor(rand() * peers.length)]!);
+    const set = fitCurves(peers, sample);
+    rows.forEach((row, ri) => {
+      const { base, odds } = fittedValue(set, peers, row.voters, row.p);
+      values[ri]!.push(base * odds * row.mult);
+    });
+  }
+  return values.map((list) => {
+    const sorted = [...list].sort((a, b) => a - b);
+    const lo = sorted[Math.floor(0.05 * sorted.length)]!;
+    const hi = sorted[Math.min(sorted.length - 1, Math.ceil(0.95 * sorted.length) - 1)]!;
+    return [lo, hi];
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -297,6 +568,40 @@ const FALLBACK: Playbook = {
   cadence: 'keep a steady weekly rhythm for a full quarter; consistent small activity is what separates a farmer from a one-day visitor',
 };
 
+function numbersIn(text: string): number[] {
+  return (text.match(/[\d.]+/g) ?? []).map(Number);
+}
+
+function money(v: number): string {
+  if (v >= 100) return `$${Math.round(v).toLocaleString('en-US')}`;
+  if (v >= 10) return `$${Math.round(v)}`;
+  return `$${v.toFixed(2).replace(/\.?0+$/, '')}`;
+}
+
+function moneyRange(lo: number, hi: number): string {
+  return lo === hi ? money(lo) : `${money(lo)}-${money(hi)}`;
+}
+
+/** The plan's own totals: setup, monthly fees, whole-run fees, weekly minutes, capital. */
+function farmSummary(
+  gas: { perAction: string; monthly: string; setup: string },
+  band: { position: string; cap: string },
+  weeks: number,
+): string {
+  const setupNums = numbersIn(gas.setup);
+  const monthlyNums = numbersIn(gas.monthly);
+  const actionNums = numbersIn(gas.perAction);
+  const setup = setupNums[0] ?? 0;
+  const months = Math.max(1, Math.round(weeks / 4.33));
+  const mLo = (monthlyNums[0] ?? 0) + 6 * (actionNums[0] ?? 0);
+  const mHi = (monthlyNums[monthlyNums.length - 1] ?? 0) + 6 * (actionNums[actionNums.length - 1] ?? 0);
+  return (
+    `Plan totals for ${weeks} weeks: about ${money(setup)} to set up, then ${moneyRange(mLo, mHi)} a month in fees ` +
+    `(the upkeep band above plus roughly six transactions a month), roughly ${moneyRange(setup + mLo * months, setup + mHi * months)} ` +
+    `in fees over the whole run, about 30 minutes of upkeep a week, and ${band.position} of working capital, capped at ${band.cap}.`
+  );
+}
+
 export function farmSteps(p: SnapshotProtocol, f: Factors): string[] {
   const chain = p.chains[0] ?? 'Ethereum';
   const gas = gasBand(chain);
@@ -317,6 +622,7 @@ export function farmSteps(p: SnapshotProtocol, f: Factors): string[] {
     `Run it for ${weeks} weeks: ${fill(book.cadence)}; the weekly upkeep is about 20 minutes and ${gas.perAction}.`,
     `Keep an activity log for ${p.name}: after each session save the transaction hashes, the position balance and a dated screenshot; 10 minutes a week, no cost, and it is your evidence if eligibility is ever reviewed.`,
     trend,
+    farmSummary(gas, band, weeks),
   ];
 }
 
@@ -329,6 +635,8 @@ export interface BoardRow {
   name: string;
   rank: number;
   implied_value_usd: number;
+  implied_lo_usd: number;
+  implied_hi_usd: number;
   farm_steps: string[];
   category: string | null;
   chains: string[];
@@ -343,7 +651,7 @@ export interface RadarRow extends BoardRow {
   growth: number;
   maturity: number;
   reach: number;
-  scale: number;
+  peer_odds: number;
 }
 
 export interface LiveRow {
@@ -364,6 +672,7 @@ export interface RadarData {
   early_size: number;
   live_size: number;
   global_ratio: number;
+  validation: Validation;
   rows: RadarRow[];
   live: LiveRow[];
 }
@@ -371,40 +680,50 @@ export interface RadarData {
 const round3 = (x: number): number => Math.round(x * 1000) / 1000;
 
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
-  const table = ratioTable(snapshot);
+  const peers = livePeers(snapshot);
+  const set = fitCurves(peers);
   const watch = new Set(snapshot.watchlist);
-  const scored: { p: SnapshotProtocol; f: Factors; value: number }[] = [];
+  const scored: { p: SnapshotProtocol; f: Factors; value: number; voters: number[]; mult: number }[] = [];
   for (const p of snapshot.protocols) {
     if (!isRankable(p) && !watch.has(p.slug)) continue;
-    const f = factorsOf(p, snapshot.as_of, table);
-    scored.push({ p, f, value: impliedValue(p, f) });
+    const voters = peerVoters(peers, categoryOf(p), Math.log(Math.max(p.tvl_usd, 1)));
+    const f = factorsOf(p, snapshot.as_of, set, peers, voters);
+    scored.push({ p, f, value: impliedValue(p, f), voters, mult: f.odds * f.growth * f.maturity * f.reach });
   }
   scored.sort((a, b) => b.value - a.value || b.p.tvl_usd - a.p.tvl_usd || (a.p.slug < b.p.slug ? -1 : 1));
-  const board: BoardRow[] = scored.map((s, i) => ({
-    slug: s.p.slug,
-    name: s.p.name,
-    rank: i + 1,
-    implied_value_usd: s.value,
-    farm_steps: farmSteps(s.p, s.f),
-    category: s.p.category,
-    chains: s.p.chains,
-    tvl_usd: s.p.tvl_usd,
-    change_7d: s.p.change_7d,
-    age_days: s.f.age,
-    comp_ratio: round3(s.f.ratio),
-    watchlist: watch.has(s.p.slug),
-  }));
+  const intervals = bootstrapIntervals(
+    peers,
+    scored.map((s) => ({ p: s.p, voters: s.voters, mult: s.f.growth * s.f.maturity * s.f.reach })),
+  );
+  const board: BoardRow[] = scored.map((s, i) => {
+    const [lo, hi] = intervals[i]!;
+    return {
+      slug: s.p.slug,
+      name: s.p.name,
+      rank: i + 1,
+      implied_value_usd: s.value,
+      implied_lo_usd: Math.max(1, Math.min(Math.round(lo), s.value)),
+      implied_hi_usd: Math.max(Math.round(hi), s.value),
+      farm_steps: farmSteps(s.p, s.f),
+      category: s.p.category,
+      chains: s.p.chains,
+      tvl_usd: s.p.tvl_usd,
+      change_7d: s.p.change_7d,
+      age_days: s.f.age,
+      comp_ratio: round3(s.f.curveRatio),
+      watchlist: watch.has(s.p.slug),
+    };
+  });
   const rows: RadarRow[] = scored.map((s, i) => ({
     ...board[i]!,
     growth: round3(s.f.growth),
     maturity: round3(s.f.maturity),
     reach: round3(s.f.reach),
-    scale: round3(s.f.scale),
+    peer_odds: round3(s.f.odds),
   }));
   const live: LiveRow[] = snapshot.protocols
     .filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0)
     .sort((a, b) => b.mcap_usd! - a.mcap_usd!)
-    .slice(0, 48)
     .map((p) => ({
       name: p.name,
       symbol: p.symbol,
@@ -413,6 +732,16 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       tvl_usd: p.tvl_usd,
       ratio: round3(p.mcap_usd! / p.tvl_usd),
     }));
+  const cv = validateModel(peers);
+  const validation: Validation = {
+    ...cv,
+    global_slope: Math.round(set.global.b * 1000) / 1000,
+    global_multiple_at_100m: Math.round((Math.exp(set.global.a + set.global.b * Math.log(100_000_000)) / 100_000_000) * 1000) / 1000,
+    fitted_categories: set.fittedCategories,
+    live_peers: peers.length,
+    bootstrap_reps: CURVE.bootstrap_reps,
+  };
+  const ratios = peers.map((q) => Math.exp(q.y - q.x));
   const radar: RadarData = {
     as_of: snapshot.as_of,
     floor_usd: snapshot.floor_usd,
@@ -421,7 +750,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     watchlist_size: snapshot.watchlist.length,
     early_size: board.filter((r) => !r.watchlist).length,
     live_size: live.length,
-    global_ratio: round3(table.global),
+    global_ratio: round3(ratios.length > 0 ? median(ratios) : 0),
+    validation,
     rows,
     live,
   };

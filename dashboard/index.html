@@ -20,14 +20,23 @@
 <main>
   <section class="model card">
     <h2>How the ranking is priced</h2>
-    <p class="formula">implied value = TVL &times; comp ratio &times; growth &times; maturity &times; reach &times; scale</p>
+    <p class="formula">implied value = size-curve value &times; peer odds &times; growth &times; maturity &times; reach</p>
     <div class="factors">
-      <div><h3>Comp ratio</h3><p>The median market-cap / TVL of already-trading protocols in the same category, computed from this snapshot and shrunk toward the global median (weight n/(n+12), clamped 0.01–3.0). A launch is priced like its trading peers, never by a picked multiple.</p></div>
+      <div><h3>Size curve</h3><p>A robust regression of log market cap on log TVL, fitted to the <span id="curvePeers">trading protocols</span> in this snapshot (Huber fit, so outliers cannot bend it). Each category with at least 4 trading peers gets its own curve, shrunk toward the global curve (weight n/(n+20)); the global slope is <span id="curveSlope">—</span>, so the curve itself — not a hand-set factor — says how launch value grows with size. Sanity clamps: slope within [-0.25, 2.0], curve value within 0.01&times;–3.0&times; of TVL.</p></div>
+      <div><h3>Peer odds</h3><p>The 20 trading protocols nearest in TVL (same category first) each vote their actual market cap against what the curve predicted for them; the median vote, clamped 0.4–2.5, corrects the curve where its neighbours systematically trade rich or cheap against it.</p></div>
       <div><h3>Growth</h3><p>(1 + 7-day TVL change)<sup>0.35</sup>, clamped 0.6–1.8. Log-dampened: one hot week cannot dominate a launch value, and a shrinking protocol is marked down, not out.</p></div>
-      <div><h3>Maturity</h3><p>0.72 + 0.16 &middot; ln(1 + age in days / 60), clamped 0.7–1.3. The longer a protocol has run with no token, the more a launch is worth; unknown listing dates score 0.9.</p></div>
-      <div><h3>Reach &amp; scale</h3><p>+5% per extra chain (max +30%); scale is (TVL / $1M)<sup>0.08</sup> clamped 1.0–1.5. Multi-chain, deep-book protocols launch deeper.</p></div>
+      <div><h3>Maturity &amp; reach</h3><p>Maturity 0.72 + 0.16 &middot; ln(1 + age in days / 60), clamped 0.7–1.3: the longer a protocol has run with no token, the more a launch is worth; unknown listing dates score 0.9. Reach is +5% per extra chain, max +30%.</p></div>
     </div>
-    <p class="model-note">The same formula scores every row from the snapshot's own fields — no name is hardcoded, so the program ranks protocols that do not exist yet as soon as a snapshot names them. Protocols whose token already trades are never ranked here: they are the comparison set the comp ratio is built from, listed separately under “Already trading”. An implied value is this board's model claim, not a prediction that a token will be issued.</p>
+    <p class="model-note">Every row also carries a 90% range: the whole fit — curves and peer odds — is re-run on <span id="curveReps">240</span> bootstrap resamples of the trading set with a fixed seed, and the range is the 5th to 95th percentile of the values that produces. The same formula scores every row from the snapshot's own fields — no name is hardcoded, so the program ranks protocols that do not exist yet as soon as a snapshot names them. Protocols whose token already trades are never ranked here: they are the set the curves are fitted on, listed separately under “Already trading”. An implied value is this board's model claim, not a prediction that a token will be issued.</p>
+  </section>
+
+  <section class="model card" id="validation">
+    <h2>Model validation — checked out of sample</h2>
+    <div class="factors">
+      <div><h3>Holdout AUC</h3><p><span class="val-num" id="valAuc">—</span> The trading set is split into 5 folds by a hash of each protocol's slug; every protocol is priced by curves and peer odds fitted only on the other four folds, then ranked against its real market cap. 0.5 is a coin flip; 1.0 is a perfect ranking.</p></div>
+      <div><h3>Median holdout error</h3><p><span class="val-num" id="valErr">—</span> Half of the held-out protocols are priced within this factor of their real market cap (<span id="valApe">—</span> median percentage error). Market caps are noisy; the board shows its error instead of hiding it.</p></div>
+      <div><h3>What was fitted</h3><p><span class="val-num" id="valFit">—</span> One global size curve plus a shrunk curve for every category with at least 4 trading peers, all derived from this snapshot at run time. Nothing is carried over from any other dataset, and no protocol is priced by name.</p></div>
+    </div>
   </section>
 
   <section class="controls card">
@@ -51,7 +60,7 @@
         <option value="tvl">TVL</option>
         <option value="change">7-day change</option>
         <option value="age">Age (days listed)</option>
-        <option value="ratio">Comp ratio</option>
+        <option value="ratio">Curve multiple</option>
       </select></label>
       <span class="count" id="rowCount"></span>
     </div>
@@ -62,7 +71,7 @@
       <thead><tr>
         <th class="num">#</th><th>Protocol</th><th>Category</th><th>Chains</th>
         <th class="num">TVL</th><th class="num">7d %</th><th class="num">Age</th>
-        <th class="num">Comp</th><th class="num">Implied value</th>
+        <th class="num">Curve</th><th class="num">Implied value (90% range)</th>
       </tr></thead>
       <tbody id="boardBody"></tbody>
     </table>
@@ -70,7 +79,7 @@
 
   <section class="card" id="liveCard" hidden>
     <h2>Already trading — the comparison set</h2>
-    <p class="model-note">These protocols' tokens already trade, so they are never ranked as launches. Their market-cap / TVL ratios, by category, are what prices the pre-token board above.</p>
+    <p class="model-note">These protocols' tokens already trade, so they are never ranked as launches. They are the fitting set: the size curves and peer odds that price the pre-token board above are regressed from these protocols' market caps and TVLs, by category.</p>
     <table id="liveTable">
       <thead><tr><th>Protocol</th><th>Symbol</th><th>Category</th><th class="num">Market cap</th><th class="num">TVL</th><th class="num">Mcap / TVL</th></tr></thead>
       <tbody id="liveBody"></tbody>

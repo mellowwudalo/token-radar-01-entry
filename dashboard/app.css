@@ -83,6 +83,11 @@ tbody tr:hover { background: var(--panel-2); }
 .pos { color: var(--green); }
 .neg { color: var(--red); }
 .value { color: var(--amber); font-weight: 700; }
+.range { display: block; font-size: 11px; color: var(--dim); font-weight: 400; }
+.val-num { font-family: var(--mono); font-size: 19px; color: var(--amber); font-weight: 700; display: block; margin-bottom: 2px; }
+.ibar { position: relative; height: 14px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 7px; margin: 14px 0 4px; }
+.ibar .iseg { position: absolute; top: 0; height: 100%; background: var(--teal-dim); border-radius: 7px; }
+.ibar .imark { position: absolute; top: -3px; width: 3px; height: 18px; background: var(--amber); border-radius: 2px; }
 #detail { border-color: var(--teal-dim); }
 #detail .d-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
 #detail h2 { font-size: 22px; margin: 0; }
