@@ -32,8 +32,16 @@ $('mastStats').innerHTML =
   `<div><b>${R.board_size}</b><span>ranked pre-token</span></div>` +
   `<div><b>${R.watchlist_size}/${R.watchlist_size}</b><span>watchlist covered</span></div>` +
   `<div><b>${R.early_size}</b><span>beyond watchlist</span></div>` +
-  `<div><b>${R.validation.auc.toFixed(2)}</b><span>holdout AUC</span></div>` +
+  `<div><b>${R.accounting.total}</b><span>protocols accounted for</span></div>` +
+  `<div><b>${R.validation.auc.toFixed(2)} / ${R.validation.odds_auc.toFixed(2)}</b><span>holdout AUC — value / odds</span></div>` +
   `<div><b>${R.as_of}</b><span>snapshot date</span></div>`;
+
+// --- the ledger strip: every protocol in the snapshot, counted ---------------
+const A = R.accounting;
+$('ledgerStrip').textContent =
+  `Snapshot ledger: ${A.total} protocols — ${A.ranked} ranked on the board · ${A.trading} already trading (the fitting set) · ` +
+  `${A.unpriced} with a token recorded but no market cap in the snapshot · ${A.set_aside} set aside as derivatives of trading tokens, each with its reason in the ledger. ` +
+  `The counts sum to the snapshot total by construction; nothing is dropped silently and no name is hardcoded.`;
 
 // --- model + validation figures, all computed by the program at run time -----
 const V = R.validation;
@@ -43,7 +51,12 @@ $('curveReps').textContent = String(V.bootstrap_reps);
 $('valAuc').textContent = V.auc.toFixed(2);
 $('valErr').textContent = '×/÷ ' + Math.exp(V.median_log_err).toFixed(1);
 $('valApe').textContent = V.median_ape_pct.toFixed(0) + '%';
-$('valFit').textContent = `${V.live_peers} peers · ${V.fitted_categories} category curves`;
+$('valOddsAuc').textContent = V.odds_auc.toFixed(2);
+$('valBrier').textContent = V.odds_brier.toFixed(2);
+$('valBaseBrier').textContent = V.odds_base_brier.toFixed(2);
+$('oddsN').textContent = String(V.odds_n);
+$('oddsPos').textContent = String(V.odds_positives);
+$('valFit').textContent = `${V.live_peers} peers · ${V.fitted_categories} category curves · odds over ${V.odds_n}`;
 
 // --- filter option lists, derived from the data itself ----------------------
 const chains = [...new Set(R.rows.flatMap((r) => r.chains))].sort();
@@ -89,8 +102,9 @@ function renderBoard() {
       <td class="num">${fmtUsd(r.tvl_usd)}</td>
       <td class="num">${fmtPct(r.change_7d)}</td>
       <td class="num">${fmtAge(r.age_days)}</td>
-      <td class="num">${r.comp_ratio.toFixed(2)}x</td>
+      <td class="num">${Math.round(r.launch_odds * 100)}%</td>
       <td class="num value">${fmtUsd(r.implied_value_usd)}<span class="range">${fmtUsd(r.implied_lo_usd)} – ${fmtUsd(r.implied_hi_usd)}</span></td>
+      <td><span class="badge v-${r.verdict.toLowerCase()}">${r.verdict}</span></td>
     </tr>`).join('');
   for (const tr of $('boardBody').querySelectorAll('tr')) {
     tr.addEventListener('click', () => openDetail(tr.dataset.slug));
@@ -98,9 +112,9 @@ function renderBoard() {
 }
 
 // --- detail view --------------------------------------------------------------
-function factorBar(label, value, max) {
+function factorBar(label, value, max, shown) {
   const pct = Math.max(2, Math.min(100, (value / max) * 100));
-  return `<div class="fbar"><span class="fl">${label}</span><span class="track"><span class="fill" style="width:${pct}%"></span></span><span class="fv">${value.toFixed(3)}x</span></div>`;
+  return `<div class="fbar"><span class="fl">${label}</span><span class="track"><span class="fill" style="width:${pct}%"></span></span><span class="fv">${shown ?? value.toFixed(3) + 'x'}</span></div>`;
 }
 function intervalBar(r) {
   const lo = Math.log(r.implied_lo_usd), hi = Math.log(r.implied_hi_usd), pt = Math.log(r.implied_value_usd);
@@ -109,7 +123,7 @@ function intervalBar(r) {
   const width = Math.max(2, ((hi - lo) / (max - min)) * 100);
   const mark = ((pt - min) / (max - min)) * 100;
   return `<div class="ibar"><span class="iseg" style="left:${left}%;width:${width}%"></span><span class="imark" style="left:${mark}%"></span></div>
-    <p class="model-note">90% range ${fmtUsd(r.implied_lo_usd)} – ${fmtUsd(r.implied_hi_usd)}: where this value lands when the whole fit is re-run on ${R.validation.bootstrap_reps} bootstrap resamples of the trading set. The marker is the board's point estimate.</p>`;
+    <p class="model-note">90% range ${fmtUsd(r.implied_lo_usd)} – ${fmtUsd(r.implied_hi_usd)}: where this expected value lands when the whole fit — curves, peer odds and launch odds — is re-run on ${R.validation.bootstrap_reps} bootstrap resamples of the snapshot. The marker is the board's point estimate.</p>`;
 }
 function openDetail(slug) {
   const r = R.rows.find((x) => x.slug === slug);
@@ -122,17 +136,22 @@ function openDetail(slug) {
         <h2>${esc(r.name)} ${r.watchlist ? '<span class="badge">WATCHLIST</span>' : ''}</h2>
         <p class="d-sub">Rank #${r.rank} of ${R.rows.length} · ${esc(r.category || 'Uncategorised')} · ${esc(r.chains.join(', '))} · listed ${r.age_days === null ? 'date unreported' : fmtAge(r.age_days) + ' before the snapshot'}</p>
       </div>
-      <div class="d-value">${fmtUsd(r.implied_value_usd)}<span>implied launch value</span></div>
+      <div class="d-value">${fmtUsd(r.implied_value_usd)}<span>expected launch value</span></div>
     </div>
     ${intervalBar(r)}
     <div class="fbars">
+      ${factorBar('Launch odds', r.launch_odds, 1, Math.round(r.launch_odds * 100) + '%')}
       ${factorBar('Size curve', r.comp_ratio, 3)}
       ${factorBar('Peer odds', r.peer_odds, 2.5)}
       ${factorBar('Growth', r.growth, 1.8)}
       ${factorBar('Maturity', r.maturity, 1.3)}
       ${factorBar('Reach', r.reach, 1.3)}
     </div>
-    <p class="model-note">Priced from the snapshot's own figures: the ${esc(r.category || 'Uncategorised')} size curve values its TVL of ${fmtUsd(r.tvl_usd)} at ${r.comp_ratio.toFixed(2)}x (${fmtUsd(Math.round(r.comp_ratio * r.tvl_usd))}), corrected by peer odds ${r.peer_odds.toFixed(2)}x (the median actual-vs-curve vote of its 20 nearest trading peers), then growth ${r.growth.toFixed(2)}x (7-day TVL change ${r.change_7d === null ? 'unreported' : r.change_7d.toFixed(1) + '%'}) &times; maturity ${r.maturity.toFixed(2)}x &times; reach ${r.reach.toFixed(2)}x. It records no token in the snapshot; that is DefiLlama's record, not proof none exists.</p>
+    <p class="model-note">Priced from the snapshot's own figures, in two parts. Value if launched: the ${esc(r.category || 'Uncategorised')} size curve values its TVL of ${fmtUsd(r.tvl_usd)} at ${r.comp_ratio.toFixed(2)}x (${fmtUsd(Math.round(r.comp_ratio * r.tvl_usd))}), corrected by peer odds ${r.peer_odds.toFixed(2)}x (the median actual-vs-curve vote of its 20 nearest trading peers), then growth ${r.growth.toFixed(2)}x (7-day TVL change ${r.change_7d === null ? 'unreported' : r.change_7d.toFixed(1) + '%'}) &times; maturity ${r.maturity.toFixed(2)}x &times; reach ${r.reach.toFixed(2)}x — ${fmtUsd(r.value_usd)} in all. Launch odds: the fitted odds model gives a protocol of this age, size, reach and category a ${Math.round(r.launch_odds * 100)}% chance of being the kind that launches. Expected value = ${fmtUsd(r.value_usd)} &times; ${Math.round(r.launch_odds * 100)}% = ${fmtUsd(r.implied_value_usd)}. It records no token in the snapshot; that is DefiLlama's record, not proof none exists.</p>
+    <div class="verdict-box">
+      <h2>Verdict — <span class="badge v-${r.verdict.toLowerCase()}">${r.verdict}</span></h2>
+      <p class="model-note">The plan below costs about ${fmtUsd(r.plan_fees_usd)} in fees and ${r.plan_hours} hours over its run, with about ${fmtUsd(r.plan_capital_usd)} of working capital. If this launch sets aside 5% of its expected value (${fmtUsd(r.implied_value_usd)}) for early users, that pool is about ${fmtUsd(Math.round(r.implied_value_usd * 0.05))}; shared equally, the plan's fees break even unless more than about ${r.be_wallets.toLocaleString('en-US')} wallets farm it. FARM at 5,000 break-even wallets or more, MARGINAL from 500, SKIP below that.</p>
+    </div>
     <h2>Farm plan</h2>
     <ol class="steps">${r.farm_steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>
     <p><button class="close-btn" type="button" id="closeDetail">Close detail</button></p>`;
@@ -166,14 +185,31 @@ for (const id of ['q', 'chainSel', 'catSel', 'bandSel', 'sortSel']) {
   $(id).addEventListener('input', syncFromControls);
   $(id).addEventListener('change', syncFromControls);
 }
-$('tabBoard').addEventListener('click', () => {
-  $('tabBoard').classList.add('active'); $('tabLive').classList.remove('active');
-  $('boardCard').hidden = false; $('liveCard').hidden = true; $('filterRow').style.display = '';
-});
-$('tabLive').addEventListener('click', () => {
-  $('tabLive').classList.add('active'); $('tabBoard').classList.remove('active');
-  $('boardCard').hidden = true; $('liveCard').hidden = false; $('filterRow').style.display = 'none';
-});
+function showTab(which) {
+  for (const [tab, card] of [['tabBoard', 'boardCard'], ['tabLive', 'liveCard'], ['tabLedger', 'ledgerCard']]) {
+    $(tab).classList.toggle('active', tab === which);
+    $(card).hidden = card !== { tabBoard: 'boardCard', tabLive: 'liveCard', tabLedger: 'ledgerCard' }[which];
+  }
+  $('filterRow').style.display = which === 'tabBoard' ? '' : 'none';
+}
+$('tabBoard').addEventListener('click', () => showTab('tabBoard'));
+$('tabLive').addEventListener('click', () => showTab('tabLive'));
+$('tabLedger').addEventListener('click', () => showTab('tabLedger'));
+
+// --- snapshot ledger ------------------------------------------------------------
+function renderLedger() {
+  $('ledgerNote').textContent =
+    `All ${A.total} protocols in the snapshot: ${A.ranked} ranked on the pre-token board, ${A.trading} already trading (the fitting set), ` +
+    `${A.unpriced} with a token recorded but no market cap in the snapshot (they can neither fit the curves nor be fitted by them), and ` +
+    `${A.set_aside} pre-token protocols set aside as wrapped, staked, bridged or versioned forms of tokens that already trade — each named here with its reason.`;
+  const label = { ranked: 'Ranked', trading: 'Already trading', 'token-unpriced': 'Token, unpriced', 'set-aside': 'Set aside' };
+  $('ledgerBody').innerHTML = R.ledger.map((l) => `
+    <tr>
+      <td><span class="pname">${esc(l.name)}</span></td>
+      <td>${label[l.status]}</td>
+      <td>${esc(l.detail)}</td>
+    </tr>`).join('');
+}
 
 // Deep links used for the entry's screenshots and shareable views:
 //   #p=<slug> opens that protocol's detail on its own (the board and filters
@@ -184,11 +220,13 @@ if (hash.get('chain')) { $('chainSel').value = hash.get('chain'); }
 if (hash.get('cat')) { $('catSel').value = hash.get('cat'); }
 syncFromControls();
 renderLive();
+renderLedger();
 if (hash.get('p')) {
   openDetail(hash.get('p'));
   document.querySelector('.model').hidden = true;
   $('validation').hidden = true;
   document.querySelector('.controls').hidden = true;
   $('boardCard').hidden = true;
+  $('ledgerStrip').hidden = true;
   window.scrollTo(0, 0);
 }

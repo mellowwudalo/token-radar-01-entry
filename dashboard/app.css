@@ -79,6 +79,16 @@ tbody tr:hover { background: var(--panel-2); }
   display: inline-block; font-size: 10.5px; font-family: var(--mono); color: #231a02;
   background: var(--amber); border-radius: 4px; padding: 1px 6px; margin-left: 8px; vertical-align: 2px;
 }
+.badge.v-farm { background: var(--green); color: #06230f; margin-left: 0; }
+.badge.v-marginal { background: var(--amber); color: #231a02; margin-left: 0; }
+.badge.v-skip { background: #43536e; color: #c7d2e4; margin-left: 0; }
+.strip {
+  max-width: 1180px; margin: 14px auto 0; padding: 10px 18px; border: 1px solid var(--teal-dim);
+  border-radius: 10px; background: var(--panel); color: var(--dim); font-size: 13.5px; line-height: 1.55;
+}
+.verdict-box { border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; margin: 14px 0; background: var(--panel-2); }
+.verdict-box h2 { font-size: 17px; margin: 0 0 4px; }
+#ledgerCard tbody tr { cursor: default; }
 .chains { color: var(--dim); font-size: 13px; }
 .pos { color: var(--green); }
 .neg { color: var(--red); }

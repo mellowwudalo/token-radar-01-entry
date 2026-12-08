@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Token Launch Radar — pre-token protocols ranked by implied launch value</title>
+<title>Token Launch Radar — pre-token protocols ranked by expected launch value</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -11,31 +11,34 @@
   <div class="masthead-in">
     <div>
       <h1>TOKEN LAUNCH RADAR</h1>
-      <p class="tagline">Every protocol that records no token yet, ranked by what its launch would be worth — with the farm plan for each.</p>
+      <p class="tagline">Every protocol that records no token yet, ranked by expected launch value — what a launch would be worth, weighted by the fitted odds that it launches at all — with a costed farm plan and a verdict for each.</p>
     </div>
     <div class="mast-stats" id="mastStats"></div>
   </div>
 </header>
 
+<div class="strip" id="ledgerStrip"></div>
+
 <main>
   <section class="model card">
     <h2>How the ranking is priced</h2>
-    <p class="formula">implied value = size-curve value &times; peer odds &times; growth &times; maturity &times; reach</p>
+    <p class="formula">expected value = launch odds &times; value if launched</p>
+    <p class="model-note">A launch value alone is a best case: it prices a token that may never exist. This board prices the expectation instead — two fitted models, each checked out of sample below. An institutional protocol that will never issue a community token can carry a large value-if-launched and still rank low here, because its launch odds are small; a younger protocol of the kind that does launch ranks above it.</p>
     <div class="factors">
+      <div><h3>Launch odds</h3><p>A logistic model fitted to the snapshot's own token record: of its <span id="oddsN">758</span> protocols, <span id="oddsPos">416</span> already record a token and the rest do not, and the model learns what separates the two groups — age and its square (launches cluster in a band of a protocol's life), size and its square, chain reach, the 7-day TVL change, whether a listing date is reported at all, and the shrunk token rate of the protocol's own category. No protocol is given odds by name.</p></div>
       <div><h3>Size curve</h3><p>A robust regression of log market cap on log TVL, fitted to the <span id="curvePeers">trading protocols</span> in this snapshot (Huber fit, so outliers cannot bend it). Each category with at least 4 trading peers gets its own curve, shrunk toward the global curve (weight n/(n+20)); the global slope is <span id="curveSlope">—</span>, so the curve itself — not a hand-set factor — says how launch value grows with size. Sanity clamps: slope within [-0.25, 2.0], curve value within 0.01&times;–3.0&times; of TVL.</p></div>
       <div><h3>Peer odds</h3><p>The 20 trading protocols nearest in TVL (same category first) each vote their actual market cap against what the curve predicted for them; the median vote, clamped 0.4–2.5, corrects the curve where its neighbours systematically trade rich or cheap against it.</p></div>
-      <div><h3>Growth</h3><p>(1 + 7-day TVL change)<sup>0.35</sup>, clamped 0.6–1.8. Log-dampened: one hot week cannot dominate a launch value, and a shrinking protocol is marked down, not out.</p></div>
-      <div><h3>Maturity &amp; reach</h3><p>Maturity 0.72 + 0.16 &middot; ln(1 + age in days / 60), clamped 0.7–1.3: the longer a protocol has run with no token, the more a launch is worth; unknown listing dates score 0.9. Reach is +5% per extra chain, max +30%.</p></div>
+      <div><h3>Growth, maturity, reach</h3><p>Growth (1 + 7-day TVL change)<sup>0.35</sup>, clamped 0.6–1.8: one hot week cannot dominate a launch value. Maturity 0.72 + 0.16 &middot; ln(1 + age in days / 60), clamped 0.7–1.3: the longer a protocol has run with no token, the more a launch is worth; unknown listing dates score 0.9. Reach is +5% per extra chain, max +30%. These three dampeners are stated constants, and the validation below prices the whole formula — dampeners included — out of sample.</p></div>
     </div>
-    <p class="model-note">Every row also carries a 90% range: the whole fit — curves and peer odds — is re-run on <span id="curveReps">240</span> bootstrap resamples of the trading set with a fixed seed, and the range is the 5th to 95th percentile of the values that produces. The same formula scores every row from the snapshot's own fields — no name is hardcoded, so the program ranks protocols that do not exist yet as soon as a snapshot names them. Protocols whose token already trades are never ranked here: they are the set the curves are fitted on, listed separately under “Already trading”. An implied value is this board's model claim, not a prediction that a token will be issued.</p>
+    <p class="model-note">Every row also carries a 90% range: the whole fit — curves, peer odds and launch odds — is re-run on <span id="curveReps">240</span> bootstrap resamples with a fixed seed, and the range is the 5th to 95th percentile of the expected values that produces. The same formulas score every row from the snapshot's own fields — no name is hardcoded, so the program ranks protocols that do not exist yet as soon as a snapshot names them. Protocols whose token already trades are never ranked here: they are the set the curves are fitted on, listed separately under “Already trading”, and every protocol in the snapshot is accounted for in the ledger below.</p>
   </section>
 
   <section class="model card" id="validation">
-    <h2>Model validation — checked out of sample</h2>
+    <h2>Model validation — both halves checked out of sample</h2>
     <div class="factors">
-      <div><h3>Holdout AUC</h3><p><span class="val-num" id="valAuc">—</span> The trading set is split into 5 folds by a hash of each protocol's slug; every protocol is priced by curves and peer odds fitted only on the other four folds, then ranked against its real market cap. 0.5 is a coin flip; 1.0 is a perfect ranking.</p></div>
-      <div><h3>Median holdout error</h3><p><span class="val-num" id="valErr">—</span> Half of the held-out protocols are priced within this factor of their real market cap (<span id="valApe">—</span> median percentage error). Market caps are noisy; the board shows its error instead of hiding it.</p></div>
-      <div><h3>What was fitted</h3><p><span class="val-num" id="valFit">—</span> One global size curve plus a shrunk curve for every category with at least 4 trading peers, all derived from this snapshot at run time. Nothing is carried over from any other dataset, and no protocol is priced by name.</p></div>
+      <div><h3>Value holdout</h3><p><span class="val-num" id="valAuc">—</span> AUC and <span class="val-num" id="valErr">—</span> median error. The trading set is split into 5 folds by a hash of each protocol's slug; every protocol is priced by the whole value formula fitted only on the other four folds, then ranked against its real market cap (<span id="valApe">—</span> median percentage error). 0.5 is a coin flip; 1.0 is a perfect ranking. Market caps are noisy; the board shows its error instead of hiding it.</p></div>
+      <div><h3>Odds holdout</h3><p><span class="val-num" id="valOddsAuc">—</span> AUC and <span class="val-num" id="valBrier">—</span> Brier score. All 758 protocols are split into the same 5 folds; each protocol's launch odds are predicted by a model fitted only on the other four folds, then scored against whether it actually records a token. The Brier score is mean squared error of the probability — lower is better, and forecasting the base rate for everyone scores <span id="valBaseBrier">—</span>.</p></div>
+      <div><h3>What was fitted</h3><p><span class="val-num" id="valFit">—</span> One global size curve plus a shrunk curve for every category with at least 4 trading peers, and one logistic launch-odds model over all 758 protocols — all derived from this snapshot at run time. Nothing is carried over from any other dataset, and no protocol is priced or given odds by name.</p></div>
     </div>
   </section>
 
@@ -43,6 +46,7 @@
     <div class="tabs">
       <button id="tabBoard" class="tab active" type="button">Pre-token board</button>
       <button id="tabLive" class="tab" type="button">Already trading (comparison set)</button>
+      <button id="tabLedger" class="tab" type="button">Snapshot ledger — every protocol accounted for</button>
     </div>
     <div class="control-row" id="filterRow">
       <label>Search <input id="q" type="text" placeholder="name or slug"></label>
@@ -71,7 +75,7 @@
       <thead><tr>
         <th class="num">#</th><th>Protocol</th><th>Category</th><th>Chains</th>
         <th class="num">TVL</th><th class="num">7d %</th><th class="num">Age</th>
-        <th class="num">Curve</th><th class="num">Implied value (90% range)</th>
+        <th class="num">Launch odds</th><th class="num">Expected value (90% range)</th><th>Verdict</th>
       </tr></thead>
       <tbody id="boardBody"></tbody>
     </table>
@@ -83,6 +87,15 @@
     <table id="liveTable">
       <thead><tr><th>Protocol</th><th>Symbol</th><th>Category</th><th class="num">Market cap</th><th class="num">TVL</th><th class="num">Mcap / TVL</th></tr></thead>
       <tbody id="liveBody"></tbody>
+    </table>
+  </section>
+
+  <section class="card" id="ledgerCard" hidden>
+    <h2>Snapshot ledger — every protocol accounted for</h2>
+    <p class="model-note" id="ledgerNote"></p>
+    <table id="ledgerTable">
+      <thead><tr><th>Protocol</th><th>Disposition</th><th>Detail</th></tr></thead>
+      <tbody id="ledgerBody"></tbody>
     </table>
   </section>
 
