@@ -34,6 +34,8 @@ $('mastStats').innerHTML =
   `<div><b>${R.early_size}</b><span>beyond watchlist</span></div>` +
   `<div><b>${R.accounting.total}</b><span>protocols accounted for</span></div>` +
   `<div><b>${R.validation.auc.toFixed(2)} / ${R.validation.odds_auc.toFixed(2)}</b><span>holdout AUC — value / odds</span></div>` +
+  `<div><b>${R.validation.odds_brier.toFixed(3)}</b><span>odds Brier (base ${R.validation.odds_base_brier.toFixed(3)})</span></div>` +
+  `<div><b>×${R.validation.wf_median_factor.toFixed(2)}</b><span>value walk-forward median error</span></div>` +
   `<div><b>${R.as_of}</b><span>snapshot date</span></div>`;
 
 // --- the ledger strip: every protocol in the snapshot, counted ---------------
@@ -57,6 +59,12 @@ $('valBaseBrier').textContent = V.odds_base_brier.toFixed(2);
 $('oddsN').textContent = String(V.odds_n);
 $('oddsPos').textContent = String(V.odds_positives);
 $('valFit').textContent = `${V.live_peers} peers · ${V.fitted_categories} category curves · odds over ${V.odds_n}`;
+$('valWf').textContent = '×/÷ ' + V.wf_median_factor.toFixed(2);
+$('valWfN').textContent = String(V.wf_n);
+$('termTable').innerHTML =
+  '<table><thead><tr><th>Formula variant</th><th class="num">Slug-hash ×</th><th class="num">Walk-forward ×</th><th>Verdict</th></tr></thead><tbody>' +
+  V.terms.map((t) => `<tr><td>${esc(t.name)}</td><td class="num">${t.hash_factor.toFixed(2)}</td><td class="num">${t.wf_factor.toFixed(2)}</td><td>${t.kept ? 'KEPT' : 'dropped'}</td></tr>`).join('') +
+  '</tbody></table>';
 
 // --- filter option lists, derived from the data itself ----------------------
 const chains = [...new Set(R.rows.flatMap((r) => r.chains))].sort();
@@ -143,14 +151,11 @@ function openDetail(slug) {
       ${factorBar('Launch odds', r.launch_odds, 1, Math.round(r.launch_odds * 100) + '%')}
       ${factorBar('Size curve', r.comp_ratio, 3)}
       ${factorBar('Peer odds', r.peer_odds, 2.5)}
-      ${factorBar('Growth', r.growth, 1.8)}
-      ${factorBar('Maturity', r.maturity, 1.3)}
-      ${factorBar('Reach', r.reach, 1.3)}
     </div>
-    <p class="model-note">Priced from the snapshot's own figures, in two parts. Value if launched: the ${esc(r.category || 'Uncategorised')} size curve values its TVL of ${fmtUsd(r.tvl_usd)} at ${r.comp_ratio.toFixed(2)}x (${fmtUsd(Math.round(r.comp_ratio * r.tvl_usd))}), corrected by peer odds ${r.peer_odds.toFixed(2)}x (the median actual-vs-curve vote of its 20 nearest trading peers), then growth ${r.growth.toFixed(2)}x (7-day TVL change ${r.change_7d === null ? 'unreported' : r.change_7d.toFixed(1) + '%'}) &times; maturity ${r.maturity.toFixed(2)}x &times; reach ${r.reach.toFixed(2)}x — ${fmtUsd(r.value_usd)} in all. Launch odds: the fitted odds model gives a protocol of this age, size, reach and category a ${Math.round(r.launch_odds * 100)}% chance of being the kind that launches. Expected value = ${fmtUsd(r.value_usd)} &times; ${Math.round(r.launch_odds * 100)}% = ${fmtUsd(r.implied_value_usd)}. It records no token in the snapshot; that is DefiLlama's record, not proof none exists.</p>
+    <p class="model-note">Priced from the snapshot's own figures, in two parts. Value if launched: the ${esc(r.category || 'Uncategorised')} size curve values its TVL of ${fmtUsd(r.tvl_usd)} at ${r.comp_ratio.toFixed(2)}x (${fmtUsd(Math.round(r.comp_ratio * r.tvl_usd))}), corrected by peer odds ${r.peer_odds.toFixed(2)}x (the median actual-vs-curve vote of its 20 nearest trading peers) — ${fmtUsd(r.value_usd)} in all, with no hand-set growth, maturity or reach multiplier: those terms failed the two-test rule on the cover. Launch odds: the fitted odds model, where age, 7-day change (${r.change_7d === null ? 'unreported' : r.change_7d.toFixed(1) + '%'}), reach, category and chain token rates enter as fitted features, gives a protocol like this a ${Math.round(r.launch_odds * 100)}% chance of being the kind that launches. Expected value = ${fmtUsd(r.value_usd)} &times; ${Math.round(r.launch_odds * 100)}% = ${fmtUsd(r.implied_value_usd)}. It records no token in the snapshot; that is DefiLlama's record, not proof none exists.</p>
     <div class="verdict-box">
-      <h2>Verdict — <span class="badge v-${r.verdict.toLowerCase()}">${r.verdict}</span></h2>
-      <p class="model-note">The plan below costs about ${fmtUsd(r.plan_fees_usd)} in fees and ${r.plan_hours} hours over its run, with about ${fmtUsd(r.plan_capital_usd)} of working capital. If this launch sets aside 5% of its expected value (${fmtUsd(r.implied_value_usd)}) for early users, that pool is about ${fmtUsd(Math.round(r.implied_value_usd * 0.05))}; shared equally, the plan's fees break even unless more than about ${r.be_wallets.toLocaleString('en-US')} wallets farm it. FARM at 5,000 break-even wallets or more, MARGINAL from 500, SKIP below that.</p>
+      <h2>Verdict — <span class="badge v-${r.verdict.toLowerCase()}">${r.verdict}</span>${r.wait ? ' <span class="badge">WAIT — TVL down over 10% in 7 days, stage in</span>' : ''}</h2>
+      <p class="model-note">The plan below costs about ${fmtUsd(r.plan_fees_usd)} in fees and ${r.plan_hours} hours over its run, with about ${fmtUsd(r.plan_capital_usd)} of working capital. If this launch sets aside 5% of its expected value (${fmtUsd(r.implied_value_usd)}) for early users, that pool is about ${fmtUsd(Math.round(r.implied_value_usd * 0.05))}; shared equally, the plan's fees break even unless more than about ${r.be_wallets.toLocaleString('en-US')} wallets farm it. At 5,000 sharing wallets the plan nets about ${fmtUsd(Math.abs(r.net_per_hour_usd))} ${r.net_per_hour_usd >= 0 ? 'per hour' : 'per hour below zero'} after fees and a 4%/yr carry charge on the capital (the T-bill hurdle). FARM at 5,000 break-even wallets or more, MARGINAL from 500, SKIP below that.</p>
     </div>
     <h2>Farm plan</h2>
     <ol class="steps">${r.farm_steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>
